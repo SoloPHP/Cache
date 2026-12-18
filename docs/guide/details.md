@@ -25,7 +25,12 @@ src/
 ├── Exception/
 │   ├── CacheException.php            Storage failures
 │   └── InvalidArgumentException.php  Invalid keys, TTLs and configuration
-└── Internal/                         Key rules, TTL conversion and serialization
+└── Internal/
+    ├── FileHeader.php                On-disk format and expiry checks
+    ├── Key.php                       Key validation and batch normalization
+    ├── PhpSerializer.php             Value encoding and decoding
+    ├── RedisClient.php               Client checks, commands and replies
+    └── Ttl.php                       Interval conversion
 ```
 
 ## Keys
@@ -60,7 +65,7 @@ Reading a payload that cannot be restored returns the default: corrupt bytes, a 
 |---|---|
 | `null` | The entry never expires |
 | A positive integer | The entry expires after that many seconds |
-| A `DateInterval` | Converted to seconds from the current time, so `P1M` is the length of the coming month. An interval too long to count saturates to the longest TTL, or to an expired one if inverted |
+| A `DateInterval` | Converted to whole seconds from the current time. For example, 1.5 seconds becomes 1 second and 500 milliseconds becomes 0. An interval too long to count saturates to the longest TTL, or to an expired one if inverted |
 | Zero or less | The entry is deleted instead of stored; the value is not serialized |
 
 The file adapter stores the expiry as a Unix timestamp in the entry's header and treats the entry as expired once the current second reaches it, so expiration has a resolution of one second. Very long TTLs are capped: the file adapter at the largest timestamp PHP can hold, the Redis adapter at 9,000,000,000,000 seconds.
@@ -71,7 +76,7 @@ The file adapter stores the expiry as a Unix timestamp in the entry's header and
 
 ```text
 var/cache/catalog/
-├── .solo-cache.lock        Pool lock, created by the first write, delete, clear() or gc(); never removed
+├── .solo-cache.lock        Pool lock, created on the first mutation and kept permanently
 ├── solo-<sha256>.cache     One entry per key: SHA-256 of the key
 └── .solo-cache-<hex>.tmp   Temporary file of a write in progress
 ```
@@ -87,7 +92,9 @@ The header gives the expiry as a Unix timestamp, or `0` for none, and the length
 
 ### Writes
 
-Serialization happens first, outside any lock. Then, holding an exclusive `flock()` on `.solo-cache.lock`, the adapter creates a temporary file with a random name in the pool directory, refusing to reuse an existing one, sets its mode to `0600`, writes the payload, checks the byte count and renames the file over the entry. `rename()` replaces the entry atomically, so a concurrent reader sees either the old file or the new one. If any step fails, the temporary file is removed.
+Serialization happens outside the lock. After acquiring an exclusive `flock()` on `.solo-cache.lock`, the adapter creates a new temporary file in the pool directory and calculates the expiry. Time spent serializing or waiting for the lock therefore leaves the full TTL available for the write.
+
+The adapter sets the file mode to `0600`, writes the header and payload separately to the same handle, checks both byte counts and closes the file. `rename()` replaces the entry atomically, so a concurrent reader sees either the old file or the new one. If any step fails, the temporary file is removed.
 
 The temporary file is always created in the pool directory itself, so the rename never crosses filesystems. If the directory has disappeared, the write fails.
 
@@ -97,11 +104,11 @@ Readers open the entry file without a lock. A reader that already has the file o
 
 ### Garbage collection
 
-Reads never delete, so `gc()` reclaims space. It lists the pool's entries without the lock and reads only each entry's header and size, never the value, so no application code runs and no class has to be loadable. An entry that is expired or corrupt is checked again under the lock, because a writer may have replaced it in the meantime, and deleted if it still qualifies.
+`gc()` scans the directory once, processing one file at a time. It reads only the header and file size, so no application code runs. It takes the lock only for a potential deletion and checks the file again under the lock. This keeps an entry that a writer refreshed in the meantime.
 
 An entry with a valid header whose value cannot be restored, for example because a class is only known to another release, stays until it expires or is rewritten. Reads treat it as a miss.
 
-Finally, under the lock, it deletes temporary files. Writers hold the lock for the whole life of their temporary file, so one seen under the lock belongs to a writer that crashed, for example on a fatal error or a killed process.
+Writers hold the lock for the entire life of a temporary file. If the file still exists when `gc()` acquires the lock, its writer stopped before publishing it and `gc()` can safely remove it.
 
 ### Permissions
 
@@ -127,7 +134,7 @@ Options are checked before every operation, so a client switched into a transact
 
 ### Batches and partial writes
 
-`getMultiple()` is one `MGET`, `deleteMultiple()` one `DEL`, and `setMultiple()` without a TTL one `MSET`, which Redis applies atomically. With a TTL, `setMultiple()` sends one `SETEX` per key in a single pipeline. A command the server rejects fails the batch, and if the connection breaks during the pipeline, keys sent before the break may already be written. A pipeline left open by a failure is discarded, so the client returns to normal mode.
+`getMultiple()` is one `MGET`, `deleteMultiple()` one `DEL`, and `setMultiple()` without a TTL one `MSET`, which Redis applies atomically. With a TTL, `setMultiple()` sends one `SETEX` per key in a single pipeline. If starting the pipeline or queuing a command fails, the adapter discards any open pipeline without calling `exec()`. Once `exec()` starts, a server error or a broken connection can leave some keys written even though the batch failed.
 
 ### Errors and reconnection
 

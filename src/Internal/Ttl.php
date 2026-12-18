@@ -22,7 +22,8 @@ final class Ttl
             return $ttl;
         }
 
-        $now = new DateTimeImmutable();
+        // Start at a whole second so fractional intervals cannot round up partway through a second.
+        $now = (new DateTimeImmutable())->setTimestamp(time());
 
         try {
             $then = $now->add($ttl);

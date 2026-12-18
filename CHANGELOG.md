@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Fractional `DateInterval` TTLs round down to whole seconds consistently.
+- File TTLs start after serialization and lock acquisition. Slow writes no longer lose time spent waiting for the pool lock.
+- File read errors follow `ErrorMode`. Garbage collection skips entries it cannot read in `ErrorMode::Fail`.
+- Redis batches stop before sending commands if starting a pipeline or queuing a command fails. Server errors take precedence over unexpected reply formats.
+
+### Changed
+
+- File writes use a single temporary file handle and write the header separately to avoid copying the payload.
+- File cleanup streams the directory. `gc()` checks entries and temporary files in one pass and locks only for potential deletions.
+- Scalar values bypass the object and resource checks during serialization.
+
 ## [2.0.1] - 2026-11-02
 
 ### Fixed
@@ -69,6 +84,7 @@ This release contains breaking changes. Read the [upgrade guide](UPGRADE.md) bef
 
 Initial release.
 
+[Unreleased]: https://github.com/SoloPHP/Cache/compare/v2.0.1...HEAD
 [2.0.1]: https://github.com/SoloPHP/Cache/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/SoloPHP/Cache/compare/v1.2.0...v2.0.0
 [1.2.0]: https://github.com/SoloPHP/Cache/compare/v1.1.0...v1.2.0

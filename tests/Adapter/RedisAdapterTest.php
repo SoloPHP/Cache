@@ -129,8 +129,9 @@ final class RedisAdapterTest extends TestCase
         $redis = $this->createMock(Redis::class);
         $this->configureClient($redis);
         $redis->expects(self::exactly(2))->method('setex')
-            ->with(self::anything(), 9_000_000_000_000, serialize(1))
-            ->willReturn(true);
+            ->with(self::anything(), min(PHP_INT_MAX, 9_000_000_000_000), serialize(1))
+            ->willReturn(true, $redis);
+        $redis->expects(self::once())->method('pipeline')->willReturnSelf();
         $redis->method('exec')->willReturn([true]);
         $adapter = new RedisAdapter($redis);
 
@@ -160,6 +161,8 @@ final class RedisAdapterTest extends TestCase
     {
         $redis = $this->createStub(Redis::class);
         $this->configureClient($redis);
+        $redis->method('pipeline')->willReturnSelf();
+        $redis->method('setex')->willReturnSelf();
         $redis->method('exec')->willReturn([true, false]);
         $adapter = new RedisAdapter($redis, ErrorMode::Fail);
 
@@ -174,10 +177,49 @@ final class RedisAdapterTest extends TestCase
         $redis = $this->createMock(Redis::class);
         // Construction and both readiness checks see an atomic client; the cleanup sees the open pipeline.
         $this->configureClient($redis, [Redis::ATOMIC, Redis::ATOMIC, Redis::ATOMIC, Redis::PIPELINE]);
-        $redis->method('exec')->willThrowException(new RedisException('read error on connection'));
+        $redis->expects(self::once())->method('pipeline')->willReturnSelf();
+        $redis->method('setex')->willReturnSelf();
+        $redis->expects(self::once())->method('exec')
+            ->willThrowException(new RedisException('read error on connection'));
         $redis->expects(self::once())->method('discard')->willReturn(true);
 
         self::assertFalse((new RedisAdapter($redis, ErrorMode::Fail))->setMultiple(['a' => 1], 30));
+    }
+
+    public function testFailedPipelineStartDoesNotSendIndividualWrites(): void
+    {
+        $redis = $this->createMock(Redis::class);
+        $this->configureClient($redis);
+        $redis->expects(self::once())->method('pipeline')->willReturn(false);
+        $redis->expects(self::never())->method('setex');
+        $redis->expects(self::never())->method('exec');
+
+        self::assertFalse((new RedisAdapter($redis, ErrorMode::Fail))->setMultiple(['a' => 1], 30));
+    }
+
+    public function testFailedQueueDiscardsPendingCommandsBeforeExec(): void
+    {
+        $redis = $this->createMock(Redis::class);
+        $this->configureClient($redis, [Redis::ATOMIC, Redis::ATOMIC, Redis::ATOMIC, Redis::PIPELINE]);
+        $redis->expects(self::once())->method('pipeline')->willReturnSelf();
+        $redis->expects(self::exactly(2))->method('setex')->willReturn($redis, false);
+        $redis->expects(self::never())->method('exec');
+        $redis->expects(self::once())->method('discard')->willReturn(true);
+
+        $this->expectException(CacheException::class);
+        (new RedisAdapter($redis))->setMultiple(['a' => 1, 'b' => 2], 30);
+    }
+
+    public function testServerErrorTakesPrecedenceOverInvalidMgetResponse(): void
+    {
+        $redis = $this->createStub(Redis::class);
+        $this->configureClient($redis);
+        $redis->method('mGet')->willReturn(false);
+        $redis->method('getLastError')->willReturn('NOPERM command denied');
+
+        $this->expectException(CacheException::class);
+        $this->expectExceptionMessage('NOPERM command denied');
+        (new RedisAdapter($redis))->getMultiple(['a']);
     }
 
     public function testUnserializableValueReachesNoRedisCommand(): void
@@ -226,6 +268,10 @@ final class RedisAdapterTest extends TestCase
     {
         $redis = $this->createStub(Redis::class);
         $this->configureClient($redis);
+        if ($command === 'exec') {
+            $redis->method('pipeline')->willReturnSelf();
+            $redis->method('setex')->willReturnSelf();
+        }
         $redis->method($command)->willReturn(false);
         $adapter = new RedisAdapter($redis, ErrorMode::Fail);
 

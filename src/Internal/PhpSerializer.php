@@ -19,6 +19,10 @@ final class PhpSerializer
 
     public static function encode(mixed $value): string
     {
+        if ($value === null || is_scalar($value)) {
+            return serialize($value);
+        }
+
         self::captureWarnings();
 
         try {

@@ -25,6 +25,13 @@ class TtlTest extends TestCase
         self::assertSame(0, Ttl::seconds(new DateInterval('PT0S')));
     }
 
+    public function testFractionalIntervalsUseOnlyWholeSeconds(): void
+    {
+        self::assertSame(0, Ttl::seconds(DateInterval::createFromDateString('999999 microseconds')));
+        self::assertSame(1, Ttl::seconds(DateInterval::createFromDateString('1 second 999999 microseconds')));
+        self::assertLessThanOrEqual(0, Ttl::seconds(DateInterval::createFromDateString('-500 milliseconds')));
+    }
+
     public function testIntervalPhpCannotApplyIsRejected(): void
     {
         $uninitialized = new class extends DateInterval {

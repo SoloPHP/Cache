@@ -8,6 +8,7 @@ use DateInterval;
 use DirectoryIterator;
 use Random\RandomException;
 use Solo\Cache\Exception\CacheException;
+use Solo\Cache\Internal\FileHeader;
 use Solo\Cache\Internal\Key;
 use Solo\Cache\Internal\PhpSerializer;
 use Solo\Cache\Internal\Ttl;
@@ -18,9 +19,6 @@ class FileAdapter extends AbstractAdapter
     private const string ENTRY = 'solo-[a-f0-9]{64}\.cache';
 
     private const string TEMPORARY = '\.solo-cache-[a-f0-9]{16}\.tmp';
-
-    /** Longest entry header: two 19-digit numbers, a space and a newline. */
-    private const int HEADER_MAX = 40;
 
     private readonly string $cacheDirectory;
 
@@ -47,26 +45,29 @@ class FileAdapter extends AbstractAdapter
     public function get(string $key, mixed $default = null): mixed
     {
         Key::validate($key);
-        $handle = $this->open($this->path($key));
+        $path = $this->path($key);
+        $handle = $this->open($path);
         if (!is_resource($handle)) {
             return $default;
         }
 
         try {
-            // The header comes first, so an expired or truncated entry is neither read nor restored.
-            $header = $this->header($handle);
-            if ($header === null || $this->isExpired($header['expires'])) {
+            $length = $this->liveLength($handle, $path);
+            if (!is_int($length)) {
                 return $default;
             }
 
-            $payload = stream_get_contents($handle);
+            $payload = @stream_get_contents($handle);
         } finally {
             fclose($handle);
         }
 
-        return is_string($payload) && strlen($payload) === $header['length']
-            ? PhpSerializer::decode($payload, $default)
-            : $default;
+        if ($payload === false || strlen($payload) !== $length) {
+            $this->fail('Failed to read cache file: ' . $path);
+            return $default;
+        }
+
+        return PhpSerializer::decode($payload, $default);
     }
 
     public function set(string $key, mixed $value, null|int|DateInterval $ttl = null): bool
@@ -77,46 +78,12 @@ class FileAdapter extends AbstractAdapter
             return $this->delete($key);
         }
 
-        $now = time();
-        $expiresAt = $seconds === null ? 0 : $now + min($seconds, PHP_INT_MAX - $now);
-
         $payload = $this->encode($value);
         if ($payload === false) {
             return false;
         }
-        $content = $expiresAt . ' ' . strlen($payload) . "\n" . $payload;
 
-        return $this->withLock(function () use ($key, $content): bool {
-            // A temporary file in the pool directory keeps rename() atomic; 'x' never reuses one.
-            try {
-                $temporary = $this->cacheDirectory . '/.solo-cache-' . bin2hex(random_bytes(8)) . '.tmp';
-            } catch (RandomException $exception) {
-                return $this->fail('Failed to name a temporary cache file', $exception);
-            }
-            $handle = @fopen($temporary, 'xb');
-            if ($handle === false) {
-                return $this->fail('Failed to create a temporary cache file: ' . $temporary);
-            }
-            fclose($handle);
-
-            $published = false;
-            try {
-                $path = $this->path($key);
-                if (!@chmod($temporary, 0600) || @file_put_contents($temporary, $content) !== strlen($content)) {
-                    return $this->fail('Failed to write cache file: ' . $temporary);
-                }
-                if (!@rename($temporary, $path)) {
-                    return $this->fail('Failed to replace cache file: ' . $path);
-                }
-
-                $published = true;
-                return true;
-            } finally {
-                if (!$published) {
-                    @unlink($temporary);
-                }
-            }
-        });
+        return $this->withLock(fn (): bool => $this->publish($this->path($key), $payload, $seconds));
     }
 
     public function delete(string $key): bool
@@ -129,14 +96,14 @@ class FileAdapter extends AbstractAdapter
     public function clear(): bool
     {
         return $this->withLock(function (): bool {
-            $files = $this->files(self::ENTRY . '|' . self::TEMPORARY);
+            $files = $this->files();
             if ($files === false) {
                 return false;
             }
 
             $success = true;
-            foreach ($files as $file) {
-                $success = $this->remove($file) && $success;
+            foreach ($files as $path => $temporary) {
+                $success = $this->remove($path) && $success;
             }
 
             return $success;
@@ -146,33 +113,66 @@ class FileAdapter extends AbstractAdapter
     /** Remove expired or corrupt entries. Schedule this periodically for file caches. */
     public function gc(): int
     {
-        $files = $this->files(self::ENTRY);
+        $files = $this->files();
         if ($files === false) {
             return 0;
         }
 
         $deleted = 0;
-        foreach ($files as $file) {
-            // Only headers are read, so no application code runs. The check is repeated
-            // under the lock because a writer may have replaced the entry in between.
-            if ($this->stale($file) && $this->withLock(fn (): bool => $this->stale($file) && $this->remove($file))) {
+        foreach ($files as $path => $temporary) {
+            if (!$temporary && !$this->stale($path)) {
+                continue;
+            }
+
+            // A writer may have refreshed the entry or published its temporary file
+            // while we waited. Any temporary file still present under the lock is abandoned.
+            $removed = $this->withLock(function () use ($path, $temporary): bool {
+                $stale = $temporary ? $this->exists($path) : $this->stale($path);
+                return $stale && $this->remove($path);
+            });
+            if ($removed) {
                 $deleted++;
             }
         }
 
-        // Writers keep a temporary file only while they hold the lock, so one
-        // seen under the lock was left behind by a writer that crashed.
-        $this->withLock(function () use (&$deleted): bool {
-            foreach ($this->files(self::TEMPORARY) ?: [] as $file) {
-                if ($this->remove($file)) {
-                    $deleted++;
-                }
+        return $deleted;
+    }
+
+    private function publish(string $path, string $payload, ?int $seconds): bool
+    {
+        // A temporary file in the pool directory keeps rename() atomic. 'x' never reuses one.
+        try {
+            $temporary = $this->cacheDirectory . '/.solo-cache-' . bin2hex(random_bytes(8)) . '.tmp';
+        } catch (RandomException $exception) {
+            return $this->fail('Failed to name a temporary cache file', $exception);
+        }
+        $handle = @fopen($temporary, 'xb');
+        if ($handle === false) {
+            return $this->fail('Failed to create a temporary cache file: ' . $temporary);
+        }
+
+        $published = false;
+        try {
+            $header = FileHeader::encode($seconds, strlen($payload));
+            if (
+                !@chmod($temporary, 0600)
+                || @fwrite($handle, $header) !== strlen($header)
+                || @fwrite($handle, $payload) !== strlen($payload)
+                || !@fclose($handle)
+            ) {
+                return $this->fail('Failed to write cache file: ' . $temporary);
             }
 
-            return true;
-        });
-
-        return $deleted;
+            $published = @rename($temporary, $path);
+            return $published ? true : $this->fail('Failed to replace cache file: ' . $path);
+        } finally {
+            if (is_resource($handle)) {
+                fclose($handle);
+            }
+            if (!$published) {
+                @unlink($temporary);
+            }
+        }
     }
 
     private function path(string $key): string
@@ -211,26 +211,23 @@ class FileAdapter extends AbstractAdapter
     }
 
     /**
-     * Reads the "<expiry> <length>\n" line that precedes the serialized value, leaving the handle
-     * at the value. An expiry of 0 means none, and the length must match the rest of the file.
-     *
      * @param resource $handle
-     * @return array{expires: int, length: int}|null
+     * @return int|null|false Payload size, null for a stale entry or false for a read error.
      */
-    private function header($handle): ?array
+    private function liveLength($handle, string $path): int|null|false
     {
-        $line = @fgets($handle, self::HEADER_MAX + 1);
-        $stat = fstat($handle);
-        if (
-            $line === false
-            || $stat === false
-            || preg_match('/\A(\d{1,19}) (\d{1,19})\n\z/', $line, $match) !== 1
-            || (int) $match[2] !== $stat['size'] - strlen($line)
-        ) {
-            return null;
+        $stat = @fstat($handle);
+        // On Unix fopen() can succeed even when the entry path is a directory.
+        if ($stat === false || ($stat['mode'] & 0170000) !== 0100000) {
+            return $this->fail('Cache path is not a readable file: ' . $path);
         }
 
-        return ['expires' => (int) $match[1], 'length' => (int) $match[2]];
+        $line = @fgets($handle, FileHeader::MAX_BYTES + 1);
+        if ($line === false && $stat['size'] > 0) {
+            return $this->fail('Failed to read cache header: ' . $path);
+        }
+
+        return $line === false ? null : FileHeader::liveLength($line, $stat['size']);
     }
 
     /**
@@ -246,17 +243,10 @@ class FileAdapter extends AbstractAdapter
         }
 
         try {
-            $header = $this->header($handle);
+            return $this->liveLength($handle, $path) === null;
         } finally {
             fclose($handle);
         }
-
-        return $header === null || $this->isExpired($header['expires']);
-    }
-
-    private function isExpired(int $expires): bool
-    {
-        return $expires !== 0 && $expires <= time();
     }
 
     private function remove(string $path): bool
@@ -276,8 +266,8 @@ class FileAdapter extends AbstractAdapter
         return file_exists($path) || is_link($path);
     }
 
-    /** @return list<string>|false */
-    private function files(string $names): array|false
+    /** @return iterable<string, bool>|false */
+    private function files(): iterable|false
     {
         try {
             $directory = new DirectoryIterator($this->cacheDirectory);
@@ -285,15 +275,19 @@ class FileAdapter extends AbstractAdapter
             return $this->fail('Failed to list cache directory: ' . $this->cacheDirectory, $exception);
         }
 
-        $pattern = '/\A(?:' . $names . ')\z/';
-        $files = [];
+        return $this->ownedFiles($directory);
+    }
+
+    /** @return iterable<string, bool> Each path maps to true for temporary files and false for entries. */
+    private function ownedFiles(DirectoryIterator $directory): iterable
+    {
+        $pattern = '/\A(?:' . self::ENTRY . '|' . self::TEMPORARY . ')\z/';
         foreach ($directory as $file) {
-            if (preg_match($pattern, $file->getFilename()) === 1 && $file->isFile()) {
-                $files[] = $file->getPathname();
+            $name = $file->getFilename();
+            if (preg_match($pattern, $name) === 1 && $file->isFile()) {
+                yield $file->getPathname() => str_starts_with($name, '.');
             }
         }
-
-        return $files;
     }
 
     /**

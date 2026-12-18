@@ -12,6 +12,7 @@ use Solo\Cache\Adapter\FileAdapter;
 use Solo\Cache\Exception\CacheException;
 use Solo\Cache\Exception\InvalidArgumentException;
 use Solo\Cache\Tests\Fixtures\RefreshingValue;
+use Solo\Cache\Tests\Fixtures\SlowValue;
 
 final class FileAdapterTest extends TestCase
 {
@@ -78,6 +79,14 @@ final class FileAdapterTest extends TestCase
     {
         self::assertTrue($this->cache->set('eon', 'value', new DateInterval('P1000000000Y')));
         self::assertSame('value', $this->cache->get('eon'));
+    }
+
+    public function testSerializationTimeDoesNotConsumeTheTtl(): void
+    {
+        $value = new SlowValue();
+        self::assertTrue($this->cache->set('slow', $value, 60));
+        $header = file_get_contents($this->path('slow'));
+        self::assertGreaterThanOrEqual($value->serializedAt + 60, (int) strtok($header, ' '));
     }
 
     public function testEntryIsAHeaderFollowedByTheSerializedValue(): void
@@ -173,6 +182,21 @@ final class FileAdapterTest extends TestCase
         } finally {
             mkdir($this->directory, 0700);
         }
+    }
+
+    public function testUnreadableEntryIsAStorageFailureAndEmptyFileIsCorrupt(): void
+    {
+        touch($this->path('empty'));
+        mkdir($this->path('blocked'));
+        self::assertSame('fallback', $this->cache->get('empty', 'fallback'));
+        self::assertSame(1, $this->cache->gc());
+        self::assertDirectoryExists($this->path('blocked'));
+
+        $this->cache->setMode(ErrorMode::Fail);
+        self::assertSame('fallback', $this->cache->get('blocked', 'fallback'));
+        $this->cache->setMode(ErrorMode::Throw);
+        $this->expectException(CacheException::class);
+        $this->cache->get('blocked');
     }
 
     public function testClearRemovesOnlyOwnedFilesAndPreservesLock(): void
