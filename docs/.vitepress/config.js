@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitepress'
+import pkg from '../package.json' with { type: 'json' }
 
 const description = 'PSR-16 cache for PHP with atomic file and Redis adapters, typed values and an explicit failure policy.'
 
@@ -21,7 +22,7 @@ export default defineConfig({
       { text: 'Guide', link: '/guide/' },
       { text: 'API', link: '/guide/api' },
       { text: 'Details', link: '/guide/details' },
-      { text: 'v2.0.0', link: 'https://github.com/SoloPHP/Cache/releases' },
+      { text: `v${pkg.version}`, link: `https://github.com/SoloPHP/Cache/releases/tag/v${pkg.version}` },
     ],
 
     sidebar: [
