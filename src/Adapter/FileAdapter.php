@@ -102,7 +102,7 @@ class FileAdapter extends AbstractAdapter
             }
 
             $success = true;
-            foreach ($files as $path => $temporary) {
+            foreach ($files as $path => $_) {
                 $success = $this->remove($path) && $success;
             }
 
@@ -222,12 +222,9 @@ class FileAdapter extends AbstractAdapter
             return $this->fail('Cache path is not a readable file: ' . $path);
         }
 
-        $line = @fgets($handle, FileHeader::MAX_BYTES + 1);
-        if ($line === false && $stat['size'] > 0) {
-            return $this->fail('Failed to read cache header: ' . $path);
-        }
+        $length = FileHeader::read($handle, $stat['size']);
 
-        return $line === false ? null : FileHeader::liveLength($line, $stat['size']);
+        return $length === false ? $this->fail('Failed to read cache header: ' . $path) : $length;
     }
 
     /**
@@ -281,11 +278,10 @@ class FileAdapter extends AbstractAdapter
     /** @return iterable<string, bool> Each path maps to true for temporary files and false for entries. */
     private function ownedFiles(DirectoryIterator $directory): iterable
     {
-        $pattern = '/\A(?:' . self::ENTRY . '|' . self::TEMPORARY . ')\z/';
+        $pattern = '/\A(?:' . self::ENTRY . '|(' . self::TEMPORARY . '))\z/';
         foreach ($directory as $file) {
-            $name = $file->getFilename();
-            if (preg_match($pattern, $name) === 1 && $file->isFile()) {
-                yield $file->getPathname() => str_starts_with($name, '.');
+            if (preg_match($pattern, $file->getFilename(), $match) === 1 && $file->isFile()) {
+                yield $file->getPathname() => isset($match[1]);
             }
         }
     }

@@ -10,7 +10,8 @@ final class SlowValue
 
     public function __serialize(): array
     {
-        sleep(1);
+        // Headers count whole seconds, so wait until just after the next one starts.
+        time_sleep_until(time() + 1.05);
         $this->serializedAt = time();
 
         return [];

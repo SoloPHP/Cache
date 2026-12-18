@@ -8,7 +8,7 @@ namespace Solo\Cache\Internal;
 final class FileHeader
 {
     /** Two 19-digit numbers, a space and a newline. */
-    public const int MAX_BYTES = 40;
+    private const int MAX_BYTES = 40;
 
     public static function encode(?int $seconds, int $length): string
     {
@@ -18,9 +18,19 @@ final class FileHeader
         return $expires . ' ' . $length . "\n";
     }
 
-    /** Expired, malformed and truncated entries all count as stale. */
-    public static function liveLength(string $line, int $size): ?int
+    /**
+     * Leaves the handle at the payload. Expired, malformed and truncated entries all count as stale.
+     *
+     * @param resource $handle
+     * @return int|null|false Payload size, null for a stale entry or false for a read error.
+     */
+    public static function read($handle, int $size): int|null|false
     {
+        $line = @fgets($handle, self::MAX_BYTES + 1);
+        if ($line === false) {
+            return $size > 0 ? false : null;
+        }
+
         if (preg_match('/\A(\d{1,19}) (\d{1,19})\n\z/', $line, $match) !== 1) {
             return null;
         }

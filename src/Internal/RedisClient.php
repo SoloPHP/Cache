@@ -48,9 +48,7 @@ final class RedisClient
 
     public function get(string $key): string|false
     {
-        $this->begin();
-        $value = $this->redis->get($key);
-        $this->checkLastError();
+        $value = $this->command(fn () => $this->redis->get($key));
         if ($value !== false && !is_string($value)) {
             throw new CacheException('Unexpected Redis GET response');
         }
@@ -64,9 +62,7 @@ final class RedisClient
      */
     public function mget(array $keys): array
     {
-        $this->begin();
-        $values = $this->redis->mGet($keys);
-        $this->checkLastError();
+        $values = $this->command(fn () => $this->redis->mGet($keys));
         if (!is_array($values) || count($values) !== count($keys)) {
             throw new CacheException('Unexpected Redis MGET response');
         }
@@ -83,44 +79,19 @@ final class RedisClient
 
     public function set(string $key, string $payload, ?int $seconds): true
     {
-        $this->begin();
-        $result = $seconds === null
+        return $this->requireWriteSuccess($this->command(fn () => $seconds === null
             ? $this->redis->set($key, $payload)
-            : $this->redis->setex($key, $seconds, $payload);
-        $this->checkLastError();
-
-        return $this->requireWriteSuccess($result);
+            : $this->redis->setex($key, $seconds, $payload)));
     }
 
     /** @param array<string, string> $values */
     public function mset(array $values, ?int $seconds): true
     {
-        $this->begin();
         if ($seconds === null) {
-            $result = $this->redis->mSet($values);
-            $this->checkLastError();
-
-            return $this->requireWriteSuccess($result);
+            return $this->requireWriteSuccess($this->command(fn () => $this->redis->mSet($values)));
         }
 
-        try {
-            if ($this->redis->pipeline() === false) {
-                throw new CacheException('Failed to start Redis pipeline');
-            }
-            foreach ($values as $key => $value) {
-                if ($this->redis->setex($key, $seconds, $value) === false) {
-                    throw new CacheException('Failed to queue Redis SETEX');
-                }
-            }
-            $results = $this->redis->exec();
-        } finally {
-            // Never leave the client queuing commands after a failure.
-            if ($this->redis->getMode() === Redis::PIPELINE) {
-                $this->redis->discard();
-            }
-        }
-
-        $this->checkLastError();
+        $results = $this->command(fn () => $this->pipelineSetex($values, $seconds));
         if (!is_array($results) || count($results) !== count($values)) {
             throw new CacheException('Unexpected Redis pipeline response');
         }
@@ -134,9 +105,7 @@ final class RedisClient
     /** @param string|list<string> $keys */
     public function delete(string|array $keys): true
     {
-        $this->begin();
-        $result = $this->redis->del($keys);
-        $this->checkLastError();
+        $result = $this->command(fn () => $this->redis->del($keys));
         if (!is_int($result) || $result < 0) {
             throw new CacheException('Redis delete returned an unsuccessful response');
         }
@@ -144,9 +113,10 @@ final class RedisClient
         return true;
     }
 
-    /** @return iterable<array<int, string>> */
-    public function scan(string $pattern): iterable
+    /** @return iterable<array<int, string>> Batches of keys that start with the prefix. */
+    public function scan(string $prefix): iterable
     {
+        $pattern = addcslashes($prefix, '\\*?[]') . '*';
         $this->begin();
         $cursor = null;
         do {
@@ -160,6 +130,42 @@ final class RedisClient
                 yield $keys;
             }
         } while ((string) $cursor !== '0');
+    }
+
+    /** @param array<string, string> $values */
+    private function pipelineSetex(array $values, int $seconds): mixed
+    {
+        try {
+            if ($this->redis->pipeline() === false) {
+                throw new CacheException('Failed to start Redis pipeline');
+            }
+            foreach ($values as $key => $value) {
+                if ($this->redis->setex($key, $seconds, $value) === false) {
+                    throw new CacheException('Failed to queue Redis SETEX');
+                }
+            }
+
+            return $this->redis->exec();
+        } finally {
+            // Never leave the client queuing commands after a failure.
+            if ($this->redis->getMode() === Redis::PIPELINE) {
+                $this->redis->discard();
+            }
+        }
+    }
+
+    /**
+     * Reports a server error before the caller can reject the reply's format.
+     *
+     * @param callable(): mixed $send
+     */
+    private function command(callable $send): mixed
+    {
+        $this->begin();
+        $reply = $send();
+        $this->checkLastError();
+
+        return $reply;
     }
 
     private function begin(): void

@@ -84,8 +84,7 @@ class RedisAdapter extends AbstractAdapter
     public function clear(): bool
     {
         return $this->run('clear', function (): bool {
-            $pattern = addcslashes($this->prefix, '\\*?[]') . '*';
-            foreach ($this->client->scan($pattern) as $keys) {
+            foreach ($this->client->scan($this->prefix) as $keys) {
                 $owned = [];
                 foreach ($keys as $key) {
                     if (

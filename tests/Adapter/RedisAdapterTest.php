@@ -6,6 +6,7 @@ namespace Solo\Cache\Tests\Adapter;
 
 use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Redis;
 use RedisException;
@@ -16,29 +17,45 @@ use Solo\Cache\Exception\InvalidArgumentException;
 
 final class RedisAdapterTest extends TestCase
 {
+    private int $redisMode;
+
     #[\Override]
     protected function setUp(): void
     {
         if (!extension_loaded('redis')) {
             self::markTestSkipped('Redis extension is not installed');
         }
+
+        $this->redisMode = Redis::ATOMIC;
     }
 
-    /**
-     * A single value is returned on every call; several are returned in turn.
-     *
-     * @param list<int> $modes
-     * @param list<bool> $connected
-     */
-    private function configureClient(Redis $redis, array $modes = [Redis::ATOMIC], array $connected = [true]): void
+    /** @param list<bool> $connected */
+    private function configureClient(Redis $redis, array $connected = [true]): void
     {
         $redis->method('isConnected')->willReturn(...$connected);
-        $redis->method('getMode')->willReturn(...$modes);
+        $redis->method('getMode')->willReturnCallback(fn (): int => $this->redisMode);
         $redis->method('getOption')->willReturnMap([
             [Redis::OPT_SERIALIZER, Redis::SERIALIZER_NONE],
             [Redis::OPT_COMPRESSION, Redis::COMPRESSION_NONE],
             [Redis::OPT_PREFIX, null],
         ]);
+    }
+
+    private function mockInterruptedPipeline(): Redis&MockObject
+    {
+        $redis = $this->createMock(Redis::class);
+        $this->configureClient($redis);
+        $redis->expects(self::once())->method('pipeline')->willReturnCallback(function () use ($redis): Redis {
+            $this->redisMode = Redis::PIPELINE;
+            return $redis;
+        });
+        $redis->expects(self::once())->method('discard')->willReturnCallback(function (): bool {
+            self::assertSame(Redis::PIPELINE, $this->redisMode);
+            $this->redisMode = Redis::ATOMIC;
+            return true;
+        });
+
+        return $redis;
     }
 
     public function testDisconnectedClientInFailModeUsesFallbacks(): void
@@ -174,16 +191,13 @@ final class RedisAdapterTest extends TestCase
 
     public function testInterruptedPipelineIsDiscarded(): void
     {
-        $redis = $this->createMock(Redis::class);
-        // Construction and both readiness checks see an atomic client; the cleanup sees the open pipeline.
-        $this->configureClient($redis, [Redis::ATOMIC, Redis::ATOMIC, Redis::ATOMIC, Redis::PIPELINE]);
-        $redis->expects(self::once())->method('pipeline')->willReturnSelf();
+        $redis = $this->mockInterruptedPipeline();
         $redis->method('setex')->willReturnSelf();
         $redis->expects(self::once())->method('exec')
             ->willThrowException(new RedisException('read error on connection'));
-        $redis->expects(self::once())->method('discard')->willReturn(true);
 
         self::assertFalse((new RedisAdapter($redis, ErrorMode::Fail))->setMultiple(['a' => 1], 30));
+        self::assertSame(Redis::ATOMIC, $redis->getMode());
     }
 
     public function testFailedPipelineStartDoesNotSendIndividualWrites(): void
@@ -199,12 +213,9 @@ final class RedisAdapterTest extends TestCase
 
     public function testFailedQueueDiscardsPendingCommandsBeforeExec(): void
     {
-        $redis = $this->createMock(Redis::class);
-        $this->configureClient($redis, [Redis::ATOMIC, Redis::ATOMIC, Redis::ATOMIC, Redis::PIPELINE]);
-        $redis->expects(self::once())->method('pipeline')->willReturnSelf();
+        $redis = $this->mockInterruptedPipeline();
         $redis->expects(self::exactly(2))->method('setex')->willReturn($redis, false);
         $redis->expects(self::never())->method('exec');
-        $redis->expects(self::once())->method('discard')->willReturn(true);
 
         $this->expectException(CacheException::class);
         (new RedisAdapter($redis))->setMultiple(['a' => 1, 'b' => 2], 30);
@@ -242,8 +253,9 @@ final class RedisAdapterTest extends TestCase
     public function testClientInATransactionIsRejectedBeforeTheValueIsSerialized(): void
     {
         $redis = $this->createStub(Redis::class);
-        $this->configureClient($redis, [Redis::ATOMIC, Redis::MULTI]);
+        $this->configureClient($redis);
         $adapter = new RedisAdapter($redis);
+        $this->redisMode = Redis::MULTI;
 
         // Serializing an anonymous object would fail with CacheException instead.
         $this->expectException(InvalidArgumentException::class);
